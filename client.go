@@ -11,6 +11,7 @@ import (
 	"go.uber.org/zap"
 )
 
+// Client 是对 etcd v3 客户端的高级封装，提供连接管理、自动重试、异步操作追踪等功能。
 type Client struct {
 	cfg       Config
 	raw       *clientv3.Client
@@ -20,10 +21,13 @@ type Client struct {
 	asyncMu   sync.Mutex
 	wg        sync.WaitGroup
 	closed    atomic.Bool
+	metrics   Metrics
 }
 
 var noopCancel = func() {}
 
+// New 根据给定的配置和可选参数创建一个新的 Client 实例。
+// 它会验证并规范化配置，建立与 etcd 集群的连接。
 func New(cfg Config, opts ...Option) (*Client, error) {
 	cfg, err := validateAndNormalizeConfig(cfg)
 	if err != nil {
@@ -38,6 +42,11 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 	}
 	if applied.logger != nil {
 		cfg.Logger = applied.logger
+	}
+
+	metrics := Metrics(nopMetrics{})
+	if applied.metrics != nil {
+		metrics = applied.metrics
 	}
 
 	tlsCfg, err := cfg.TLS.load()
@@ -65,13 +74,16 @@ func New(cfg Config, opts ...Option) (*Client, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	return &Client{
-		cfg:    cfg,
-		raw:    raw,
-		ctx:    ctx,
-		cancel: cancel,
+		cfg:     cfg,
+		raw:     raw,
+		ctx:     ctx,
+		cancel:  cancel,
+		metrics: metrics,
 	}, nil
 }
 
+// Close 关闭客户端连接并释放所有相关资源。
+// 该方法是幂等的，多次调用是安全的；会等待所有进行中的异步操作完成后再关闭底层连接。
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
@@ -79,21 +91,28 @@ func (c *Client) Close() error {
 
 	var err error
 	c.closeOnce.Do(func() {
+		// Mark closed and cancel context under lock to prevent new async ops.
 		c.asyncMu.Lock()
 		c.closed.Store(true)
 		if c.cancel != nil {
 			c.cancel()
 		}
+		c.asyncMu.Unlock()
+
+		// Wait for all in-flight async operations to finish before closing
+		// the underlying client. This avoids holding asyncMu during raw.Close()
+		// which could block if gRPC shutdown is slow.
+		c.wg.Wait()
+
 		if c.raw != nil {
 			err = c.raw.Close()
 		}
 		c.logDebug("etcdx client closed", zap.Int("endpoint_count", len(c.cfg.Endpoints)))
-		c.asyncMu.Unlock()
-		c.wg.Wait()
 	})
 	return err
 }
 
+// Raw 返回底层的 etcd v3 原始客户端，可用于执行本库未封装的低级操作。
 func (c *Client) Raw() *clientv3.Client {
 	if c == nil {
 		return nil
@@ -101,6 +120,7 @@ func (c *Client) Raw() *clientv3.Client {
 	return c.raw
 }
 
+// Config 返回客户端当前配置的深拷贝副本。
 func (c *Client) Config() Config {
 	if c == nil {
 		return Config{}
@@ -151,6 +171,12 @@ func (c *Client) logWarn(msg string, fields ...Field) {
 		return
 	}
 	c.cfg.Logger.Warn(msg, fields...)
+}
+
+func (c *Client) observeOp(op string, start time.Time, err error) {
+	if c != nil && c.metrics != nil {
+		c.metrics.ObserveOpDuration(op, time.Since(start), err)
+	}
 }
 
 type zapLoggerProvider interface {

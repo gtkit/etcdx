@@ -10,22 +10,29 @@ import (
 	"go.uber.org/zap"
 )
 
+// Lease 表示 etcd 租约的授予结果，包含租约 ID、TTL 及原始响应。
 type Lease struct {
 	Response *clientv3.LeaseGrantResponse
 	ID       clientv3.LeaseID
 	TTL      int64
 }
 
+// KeepAliveResponse 表示租约续期的响应，包含租约 ID、剩余 TTL 及原始响应。
 type KeepAliveResponse struct {
 	Response *clientv3.LeaseKeepAliveResponse
 	ID       clientv3.LeaseID
 	TTL      int64
 }
 
+// KeepAliveStream 是租约续期流的接口，提供续期响应通道、错误查询、停止和完成信号等方法。
 type KeepAliveStream interface {
+	// C 返回接收续期响应的只读通道。
 	C() <-chan KeepAliveResponse
+	// Err 返回续期流中发生的错误。
 	Err() error
+	// Stop 停止续期流并释放相关资源。
 	Stop() error
+	// Done 返回一个通道，当续期流结束时该通道会被关闭。
 	Done() <-chan struct{}
 }
 
@@ -40,6 +47,7 @@ type keepAliveStream struct {
 	err             error
 }
 
+// GrantLease 向 etcd 申请一个指定 TTL（秒）的租约，返回包含租约 ID 的 Lease 对象。
 func (c *Client) GrantLease(ctx context.Context, ttl int64) (*Lease, error) {
 	if err := c.ensureOpen(); err != nil {
 		return nil, err
@@ -54,7 +62,9 @@ func (c *Client) GrantLease(ctx context.Context, ttl int64) (*Lease, error) {
 	}
 	defer cancel()
 
+	start := time.Now()
 	resp, err := c.raw.Grant(reqCtx, ttl)
+	c.observeOp("grant_lease", start, err)
 	if err != nil {
 		return nil, fmt.Errorf("etcdx: grant lease: %w", err)
 	}
@@ -65,6 +75,7 @@ func (c *Client) GrantLease(ctx context.Context, ttl int64) (*Lease, error) {
 	}, nil
 }
 
+// RevokeLease 撤销指定的租约，关联该租约的所有键将被同时删除。
 func (c *Client) RevokeLease(ctx context.Context, leaseID clientv3.LeaseID) error {
 	if err := c.ensureOpen(); err != nil {
 		return err
@@ -75,12 +86,16 @@ func (c *Client) RevokeLease(ctx context.Context, leaseID clientv3.LeaseID) erro
 	}
 	defer cancel()
 
-	if _, err := c.raw.Revoke(reqCtx, leaseID); err != nil {
+	start := time.Now()
+	_, err = c.raw.Revoke(reqCtx, leaseID)
+	c.observeOp("revoke_lease", start, err)
+	if err != nil {
 		return fmt.Errorf("etcdx: revoke lease %d: %w", leaseID, err)
 	}
 	return nil
 }
 
+// KeepAlive 为指定租约启动自动续期，返回一个 KeepAliveStream 用于接收续期响应。
 func (c *Client) KeepAlive(ctx context.Context, leaseID clientv3.LeaseID, _ ...KeepAliveOption) (KeepAliveStream, error) {
 	if err := c.ensureOpen(); err != nil {
 		return nil, err
@@ -93,7 +108,7 @@ func (c *Client) KeepAlive(ctx context.Context, leaseID clientv3.LeaseID, _ ...K
 	}
 
 	streamCtx, cancel := context.WithCancel(context.Background())
-	userDone := doneChan(ctx)
+	userDone := DoneChan(ctx)
 	upstream, err := c.raw.KeepAlive(streamCtx, leaseID)
 	if err != nil {
 		c.wg.Done()
@@ -123,8 +138,13 @@ func (c *Client) KeepAlive(ctx context.Context, leaseID clientv3.LeaseID, _ ...K
 				return
 			case resp, ok := <-upstream:
 				if !ok {
-					if !stream.isStopRequested() && c.ctx.Err() == nil {
-						c.logWarn("etcdx keepalive stream closed", zap.Int64("lease_id", int64(leaseID)))
+					if !stream.isStopRequested() {
+						if c.ctx.Err() != nil {
+							stream.setErr(ErrClosed)
+						} else {
+							stream.setErr(ErrStopped)
+							c.logWarn("etcdx keepalive stream closed unexpectedly", zap.Int64("lease_id", int64(leaseID)))
+						}
 					}
 					return
 				}
@@ -164,6 +184,7 @@ func (c *Client) KeepAlive(ctx context.Context, leaseID clientv3.LeaseID, _ ...K
 	return stream, nil
 }
 
+// KeepAliveOption 是 KeepAlive 操作的可选配置函数类型。
 type KeepAliveOption func(*keepAliveOptions)
 
 type keepAliveOptions struct{}

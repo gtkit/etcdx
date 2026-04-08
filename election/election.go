@@ -1,9 +1,10 @@
+// Package election 提供基于 etcd 的分布式领导者选举功能，
+// 支持竞选、观察领导者变更和主动放弃领导权等操作。
 package election
 
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -14,11 +15,15 @@ import (
 
 const defaultTTL = 10
 
+// Elector 是分布式选举器，封装了 etcd 客户端和选举配置，
+// 提供 Campaign 和 Observe 方法来参与或观察领导者选举。
 type Elector struct {
 	client *etcdx.Client
 	opts   options
 }
 
+// Leadership 表示一次成功的领导者选举结果，
+// 持有当选后的 key、value、租约 ID 以及底层 session 信息。
 type Leadership struct {
 	key        string
 	value      string
@@ -30,17 +35,27 @@ type Leadership struct {
 	resignErr  error
 }
 
+// Event 表示一次领导者变更事件，包含选举 key、领导者 key、值和修订版本号。
 type Event struct {
-	Key       string
+	// Key 是选举使用的逻辑 key。
+	Key string
+	// LeaderKey 是当前领导者在 etcd 中的实际 key（已去除命名空间前缀）。
 	LeaderKey string
-	Value     string
-	Revision  int64
+	// Value 是当前领导者竞选时设置的值。
+	Value string
+	// Revision 是该事件对应的 etcd 修订版本号。
+	Revision int64
 }
 
+// Observer 是领导者选举的观察者接口，用于接收领导者变更事件。
 type Observer interface {
+	// C 返回一个只读通道，用于接收领导者变更事件。
 	C() <-chan Event
+	// Err 返回观察过程中发生的错误（如果有）。
 	Err() error
+	// Stop 停止观察并释放相关资源，阻塞直到清理完成。
 	Stop() error
+	// Done 返回一个通道，当观察者停止时该通道会被关闭。
 	Done() <-chan struct{}
 }
 
@@ -55,8 +70,13 @@ type observer struct {
 	err           error
 }
 
+// Option 是 Elector 的配置选项函数类型。
 type Option func(*options)
+
+// CampaignOption 是 Campaign 方法的配置选项函数类型。
 type CampaignOption func(*campaignOptions)
+
+// ObserveOption 是 Observe 方法的配置选项函数类型。
 type ObserveOption func(*observeOptions)
 
 type options struct {
@@ -71,6 +91,7 @@ type observeOptions struct {
 	ttl int
 }
 
+// New 创建一个新的 Elector 实例，使用给定的 etcd 客户端和可选配置。
 func New(client *etcdx.Client, opts ...Option) *Elector {
 	out := options{defaultTTL: defaultTTL}
 	for _, opt := range opts {
@@ -84,24 +105,29 @@ func New(client *etcdx.Client, opts ...Option) *Elector {
 	return &Elector{client: client, opts: out}
 }
 
+// WithDefaultTTL 设置 Elector 的默认租约 TTL（秒），用于 Campaign 和 Observe 的默认超时。
 func WithDefaultTTL(ttl int) Option {
 	return func(opts *options) {
 		opts.defaultTTL = ttl
 	}
 }
 
+// WithTTL 设置单次竞选的租约 TTL（秒），覆盖 Elector 的默认 TTL。
 func WithTTL(ttl int) CampaignOption {
 	return func(opts *campaignOptions) {
 		opts.ttl = ttl
 	}
 }
 
+// WithObserveTTL 设置观察者 session 的租约 TTL（秒），覆盖 Elector 的默认 TTL。
 func WithObserveTTL(ttl int) ObserveOption {
 	return func(opts *observeOptions) {
 		opts.ttl = ttl
 	}
 }
 
+// Campaign 参与指定 key 的领导者竞选，阻塞直到当选成功或上下文取消。
+// 当选成功后返回 Leadership 实例，调用者可通过其 Done 通道感知领导权丢失。
 func (e *Elector) Campaign(ctx context.Context, key, value string, opts ...CampaignOption) (*Leadership, error) {
 	if e == nil || e.client == nil {
 		return nil, etcdx.ErrClosed
@@ -131,7 +157,7 @@ func (e *Elector) Campaign(ctx context.Context, key, value string, opts ...Campa
 		return nil, fmt.Errorf("election: create session for %q: %w", key, err)
 	}
 
-	election := concurrency.NewElection(session, namespacedKey(e.client.Config().Namespace, key))
+	election := concurrency.NewElection(session, etcdx.NamespacedKey(e.client.Config().Namespace, key))
 	if err := election.Campaign(ctx, value); err != nil {
 		_ = session.Close()
 		return nil, fmt.Errorf("election: campaign %q: %w", key, err)
@@ -147,6 +173,7 @@ func (e *Elector) Campaign(ctx context.Context, key, value string, opts ...Campa
 	}, nil
 }
 
+// Observe 开始观察指定 key 的领导者变更事件，返回一个 Observer 用于接收事件通知。
 func (e *Elector) Observe(ctx context.Context, key string, opts ...ObserveOption) (Observer, error) {
 	if e == nil || e.client == nil {
 		return nil, etcdx.ErrClosed
@@ -166,7 +193,7 @@ func (e *Elector) Observe(ctx context.Context, key string, opts ...ObserveOption
 	}
 
 	observeCtx, cancel := context.WithCancel(context.Background())
-	userDone := doneChan(ctx)
+	userDone := etcdx.DoneChan(ctx)
 
 	session, err := concurrency.NewSession(
 		e.client.Raw(),
@@ -178,7 +205,7 @@ func (e *Elector) Observe(ctx context.Context, key string, opts ...ObserveOption
 		return nil, fmt.Errorf("election: create observer session for %q: %w", key, err)
 	}
 
-	election := concurrency.NewElection(session, namespacedKey(e.client.Config().Namespace, key))
+	election := concurrency.NewElection(session, etcdx.NamespacedKey(e.client.Config().Namespace, key))
 	upstream := election.Observe(observeCtx)
 
 	obs := &observer{
@@ -211,7 +238,7 @@ func (e *Elector) Observe(ctx context.Context, key string, opts ...ObserveOption
 				kv := resp.Kvs[0]
 				event := Event{
 					Key:       key,
-					LeaderKey: stripNamespace(e.client.Config().Namespace, string(kv.Key)),
+					LeaderKey: etcdx.StripNamespace(e.client.Config().Namespace, string(kv.Key)),
 					Value:     string(kv.Value),
 					Revision:  kv.ModRevision,
 				}
@@ -240,6 +267,7 @@ func (e *Elector) Observe(ctx context.Context, key string, opts ...ObserveOption
 	return obs, nil
 }
 
+// Resign 主动放弃领导权并关闭底层 session。该方法是幂等的，多次调用安全。
 func (l *Leadership) Resign(ctx context.Context) error {
 	if l == nil {
 		return nil
@@ -262,6 +290,7 @@ func (l *Leadership) Resign(ctx context.Context) error {
 	return l.resignErr
 }
 
+// Key 返回当前领导者竞选使用的逻辑 key。
 func (l *Leadership) Key() string {
 	if l == nil {
 		return ""
@@ -269,6 +298,7 @@ func (l *Leadership) Key() string {
 	return l.key
 }
 
+// Value 返回当前领导者竞选时设置的值。
 func (l *Leadership) Value() string {
 	if l == nil {
 		return ""
@@ -276,6 +306,7 @@ func (l *Leadership) Value() string {
 	return l.value
 }
 
+// LeaseID 返回当前领导者 session 的租约 ID。
 func (l *Leadership) LeaseID() clientv3.LeaseID {
 	if l == nil {
 		return 0
@@ -283,6 +314,7 @@ func (l *Leadership) LeaseID() clientv3.LeaseID {
 	return l.leaseID
 }
 
+// Done 返回一个通道，当领导权丢失（session 过期或被关闭）时该通道会被关闭。
 func (l *Leadership) Done() <-chan struct{} {
 	if l == nil {
 		return nil
@@ -337,30 +369,3 @@ func (o *observer) isStopRequested() bool {
 	return o.stopRequested
 }
 
-func doneChan(ctx context.Context) <-chan struct{} {
-	if ctx == nil {
-		return nil
-	}
-	return ctx.Done()
-}
-
-func namespacedKey(namespace, key string) string {
-	if namespace == "" {
-		return key
-	}
-	if strings.HasPrefix(key, "/") {
-		return namespace + key
-	}
-	return namespace + "/" + key
-}
-
-func stripNamespace(namespace, key string) string {
-	if namespace == "" {
-		return key
-	}
-	prefix := namespace + "/"
-	if strings.HasPrefix(key, prefix) {
-		return strings.TrimPrefix(key, prefix)
-	}
-	return key
-}

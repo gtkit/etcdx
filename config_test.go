@@ -49,7 +49,7 @@ func TestConfigValidateAndNormalizeAppliesDefaults(t *testing.T) {
 	if cfg.Watch.BufferSize != 128 {
 		t.Fatalf("unexpected watch buffer size: %d", cfg.Watch.BufferSize)
 	}
-	if !cfg.Watch.ProgressNotify {
+	if cfg.Watch.ProgressNotify == nil || !*cfg.Watch.ProgressNotify {
 		t.Fatal("expected watch progress notify default")
 	}
 	if cfg.Retry.MaxAttempts != 3 {
@@ -91,7 +91,7 @@ func TestConfigValidateAndNormalizeKeepsWatchProgressNotifyDefaultWhenOnlyBuffer
 	if err != nil {
 		t.Fatalf("validate config: %v", err)
 	}
-	if !cfg.Watch.ProgressNotify {
+	if cfg.Watch.ProgressNotify == nil || !*cfg.Watch.ProgressNotify {
 		t.Fatal("expected watch progress notify default to remain enabled")
 	}
 }

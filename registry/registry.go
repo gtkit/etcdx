@@ -1,3 +1,4 @@
+// Package registry 提供基于 etcd 的服务注册与发现功能，支持服务注册、服务发现和变更监听。
 package registry
 
 import (
@@ -18,51 +19,79 @@ const (
 	defaultBasePath       = "registry"
 )
 
+// Registry 是基于 etcd 的服务注册中心，提供服务注册、发现和监听功能。
 type Registry struct {
 	client *etcdx.Client
 	opts   options
 }
 
+// Service 表示一个已注册的服务实例信息。
 type Service struct {
-	Name     string            `json:"name"`
-	ID       string            `json:"id"`
-	Address  string            `json:"address"`
-	Version  string            `json:"version,omitempty"`
-	Weight   int               `json:"weight,omitempty"`
-	Tags     []string          `json:"tags,omitempty"`
+	// Name 是服务名称。
+	Name string `json:"name"`
+	// ID 是服务实例的唯一标识。
+	ID string `json:"id"`
+	// Address 是服务实例的网络地址。
+	Address string `json:"address"`
+	// Version 是服务实例的版本号。
+	Version string `json:"version,omitempty"`
+	// Weight 是服务实例的权重，用于负载均衡。
+	Weight int `json:"weight,omitempty"`
+	// Tags 是服务实例的标签列表，用于分类和筛选。
+	Tags []string `json:"tags,omitempty"`
+	// Metadata 是服务实例的自定义元数据。
 	Metadata map[string]string `json:"metadata,omitempty"`
-	Status   string            `json:"status,omitempty"`
+	// Status 是服务实例的当前状态。
+	Status string `json:"status,omitempty"`
 }
 
+// OnKeepAliveLost 是当心跳保活流意外中断时调用的回调函数类型。
+// 这通常意味着服务注册已丢失，租约将在 etcd 服务器上过期。
+// 回调函数接收对应的服务实例和错误信息作为参数。
+type OnKeepAliveLost func(service Service, err error)
+
+// Registration 表示一个活跃的服务注册，包含租约续期和注销功能。
 type Registration struct {
-	client    *etcdx.Client
-	service   Service
-	path      string
-	leaseID   clientv3.LeaseID
-	keepAlive etcdx.KeepAliveStream
-	done      chan struct{}
-	stopOnce  sync.Once
-	wg        sync.WaitGroup
-	mu        sync.RWMutex
-	err       error
+	client          *etcdx.Client
+	service         Service
+	path            string
+	leaseID         clientv3.LeaseID
+	keepAlive       etcdx.KeepAliveStream
+	done            chan struct{}
+	stopOnce        sync.Once
+	wg              sync.WaitGroup
+	mu              sync.RWMutex
+	err             error
+	onKeepAliveLost OnKeepAliveLost
 }
 
+// EventType 表示服务变更事件的类型。
 type EventType string
 
 const (
+	// EventTypeUpsert 表示服务实例被创建或更新的事件。
 	EventTypeUpsert EventType = "upsert"
+	// EventTypeDelete 表示服务实例被删除的事件。
 	EventTypeDelete EventType = "delete"
 )
 
+// Event 表示一个服务变更事件，包含事件类型和相关的服务实例。
 type Event struct {
-	Type    EventType
+	// Type 是事件类型，可以是 upsert 或 delete。
+	Type EventType
+	// Service 是与该事件关联的服务实例。
 	Service Service
 }
 
+// WatchStream 是服务变更监听流的接口，用于接收服务变更事件。
 type WatchStream interface {
+	// C 返回一个只读通道，用于接收服务变更事件。
 	C() <-chan Event
+	// Err 返回监听流中发生的错误，如果没有错误则返回 nil。
 	Err() error
+	// Stop 停止监听流并释放相关资源。
 	Stop() error
+	// Done 返回一个通道，当监听流结束时该通道会被关闭。
 	Done() <-chan struct{}
 }
 
@@ -75,9 +104,16 @@ type watchStream struct {
 	err      error
 }
 
+// Option 是 Registry 的配置选项函数类型。
 type Option func(*options)
+
+// RegisterOption 是服务注册的配置选项函数类型。
 type RegisterOption func(*registerOptions)
+
+// DiscoverOption 是服务发现的配置选项函数类型。
 type DiscoverOption func(*discoverOptions)
+
+// WatchOption 是服务监听的配置选项函数类型。
 type WatchOption func(*watchOptions)
 
 type options struct {
@@ -86,7 +122,8 @@ type options struct {
 }
 
 type registerOptions struct {
-	ttl int64
+	ttl             int64
+	onKeepAliveLost OnKeepAliveLost
 }
 
 type discoverOptions struct{}
@@ -95,6 +132,7 @@ type watchOptions struct {
 	buffer int
 }
 
+// New 创建一个新的 Registry 实例，使用给定的 etcd 客户端和可选配置项。
 func New(client *etcdx.Client, opts ...Option) *Registry {
 	out := options{
 		defaultTTL: defaultTTL,
@@ -115,24 +153,36 @@ func New(client *etcdx.Client, opts ...Option) *Registry {
 	return &Registry{client: client, opts: out}
 }
 
+// WithDefaultTTL 设置服务注册的默认租约 TTL（秒），未单独指定 TTL 的注册将使用此值。
 func WithDefaultTTL(ttl int64) Option {
 	return func(opts *options) {
 		opts.defaultTTL = ttl
 	}
 }
 
+// WithBasePath 设置服务注册在 etcd 中的基础路径前缀。
 func WithBasePath(path string) Option {
 	return func(opts *options) {
 		opts.basePath = path
 	}
 }
 
+// WithTTL 设置单次服务注册的租约 TTL（秒），会覆盖默认 TTL 值。
 func WithTTL(ttl int64) RegisterOption {
 	return func(opts *registerOptions) {
 		opts.ttl = ttl
 	}
 }
 
+// WithOnKeepAliveLost 注册一个回调函数，当心跳保活流意外丢失时会被调用。
+// 调用者可以通过该回调检测到服务注册已丢失，并采取补救措施（例如重新注册）。
+func WithOnKeepAliveLost(fn OnKeepAliveLost) RegisterOption {
+	return func(opts *registerOptions) {
+		opts.onKeepAliveLost = fn
+	}
+}
+
+// Register 将服务实例注册到 etcd，并自动维护租约续期。返回一个 Registration 对象用于管理注册生命周期。
 func (r *Registry) Register(ctx context.Context, service Service, opts ...RegisterOption) (*Registration, error) {
 	service, err := validateService(service)
 	if err != nil {
@@ -180,12 +230,13 @@ func (r *Registry) Register(ctx context.Context, service Service, opts ...Regist
 	}
 
 	registration := &Registration{
-		client:    r.client,
-		service:   service,
-		path:      path,
-		leaseID:   lease.ID,
-		keepAlive: keepAlive,
-		done:      make(chan struct{}),
+		client:          r.client,
+		service:         service,
+		path:            path,
+		leaseID:         lease.ID,
+		keepAlive:       keepAlive,
+		done:            make(chan struct{}),
+		onKeepAliveLost: registerOpts.onKeepAliveLost,
 	}
 	registration.wg.Add(1)
 	go func() {
@@ -193,12 +244,18 @@ func (r *Registry) Register(ctx context.Context, service Service, opts ...Regist
 		defer close(registration.done)
 		for range keepAlive.C() {
 		}
-		registration.setErr(keepAlive.Err())
+		if err := keepAlive.Err(); err != nil {
+			registration.setErr(err)
+			if registration.onKeepAliveLost != nil {
+				registration.onKeepAliveLost(cloneService(service), err)
+			}
+		}
 	}()
 
 	return registration, nil
 }
 
+// Discover 查询指定服务名称下所有已注册的服务实例列表。
 func (r *Registry) Discover(ctx context.Context, service string, _ ...DiscoverOption) ([]Service, error) {
 	if r == nil || r.client == nil {
 		return nil, etcdx.ErrClosed
@@ -223,6 +280,7 @@ func (r *Registry) Discover(ctx context.Context, service string, _ ...DiscoverOp
 	return instances, nil
 }
 
+// Watch 监听指定服务名称下的服务实例变更事件，返回一个 WatchStream 用于接收事件。
 func (r *Registry) Watch(ctx context.Context, service string, _ ...WatchOption) (WatchStream, error) {
 	if r == nil || r.client == nil {
 		return nil, etcdx.ErrClosed
@@ -249,7 +307,7 @@ func (r *Registry) Watch(ctx context.Context, service string, _ ...WatchOption) 
 		}
 	case <-upstream.Done():
 		return nil, upstream.Err()
-	case <-doneChan(ctx):
+	case <-etcdx.DoneChan(ctx):
 		_ = upstream.Stop()
 		return nil, ctx.Err()
 	}
@@ -267,6 +325,7 @@ func (r *Registry) servicePath(name, id string) string {
 	return r.opts.basePath + "/" + name + "/" + id
 }
 
+// Deregister 注销服务实例，停止心跳保活并从 etcd 中删除注册信息。
 func (r *Registration) Deregister(ctx context.Context) error {
 	if r == nil {
 		return nil
@@ -291,6 +350,7 @@ func (r *Registration) Deregister(ctx context.Context) error {
 	return r.Err()
 }
 
+// KeepAliveDone 返回一个通道，当心跳保活流结束时该通道会被关闭。
 func (r *Registration) KeepAliveDone() <-chan struct{} {
 	if r == nil {
 		return nil
@@ -298,6 +358,7 @@ func (r *Registration) KeepAliveDone() <-chan struct{} {
 	return r.done
 }
 
+// Service 返回该注册对应的服务实例信息的副本。
 func (r *Registration) Service() Service {
 	if r == nil {
 		return Service{}
@@ -305,6 +366,7 @@ func (r *Registration) Service() Service {
 	return cloneService(r.service)
 }
 
+// Err 返回注册过程中发生的错误，如果没有错误则返回 nil。
 func (r *Registration) Err() error {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -475,9 +537,3 @@ func cloneService(service Service) Service {
 	return out
 }
 
-func doneChan(ctx context.Context) <-chan struct{} {
-	if ctx == nil {
-		return nil
-	}
-	return ctx.Done()
-}

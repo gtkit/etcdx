@@ -2,21 +2,27 @@ package etcdx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
 	mvccpb "go.etcd.io/etcd/api/v3/mvccpb"
+	rpctypes "go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 )
 
+// WatchEventType 表示监听事件的类型。
 type WatchEventType string
 
 const (
-	WatchEventTypePut    WatchEventType = "put"
+	// WatchEventTypePut 表示键被创建或更新的事件类型。
+	WatchEventTypePut WatchEventType = "put"
+	// WatchEventTypeDelete 表示键被删除的事件类型。
 	WatchEventTypeDelete WatchEventType = "delete"
 )
 
+// WatchEvent 表示一个监听事件，包含事件类型、键值对、修订版本号等信息。
 type WatchEvent struct {
 	Type           WatchEventType
 	KV             KeyValue
@@ -27,10 +33,15 @@ type WatchEvent struct {
 	Canceled       bool
 }
 
+// WatchStream 是监听流的接口，提供事件通道、错误查询、停止和完成信号等方法。
 type WatchStream interface {
+	// C 返回接收监听事件的只读通道。
 	C() <-chan WatchEvent
+	// Err 返回监听流中发生的错误。
 	Err() error
+	// Stop 停止监听流并释放相关资源。
 	Stop() error
+	// Done 返回一个通道，当监听流结束时该通道会被关闭。
 	Done() <-chan struct{}
 }
 
@@ -46,8 +57,11 @@ type watchOptions struct {
 	fragment          bool
 	rangeEnd          string
 	bufferSize        int
+	autoReconnect     bool
+	maxReconnects     int
 }
 
+// WatchOption 是 Watch 操作的可选配置函数类型。
 type WatchOption func(*watchOptions)
 
 type watchStream struct {
@@ -58,32 +72,38 @@ type watchStream struct {
 	stopRequested bool
 	mu            sync.RWMutex
 	err           error
+	lastRevision  int64
 }
 
+// WithWatchPrefix 启用前缀监听，监听所有以指定键为前缀的键变更事件。
 func WithWatchPrefix() WatchOption {
 	return func(opts *watchOptions) {
 		opts.prefix = true
 	}
 }
 
+// WithWatchStartRevision 设置监听的起始修订版本号，从该版本开始接收事件。
 func WithWatchStartRevision(rev int64) WatchOption {
 	return func(opts *watchOptions) {
 		opts.startRevision = rev
 	}
 }
 
+// WithWatchPrevKV 启用在监听事件中返回变更前的键值对。
 func WithWatchPrevKV() WatchOption {
 	return func(opts *watchOptions) {
 		opts.prevKV = true
 	}
 }
 
+// WithWatchCreatedNotify 启用监听流创建成功的通知事件。
 func WithWatchCreatedNotify() WatchOption {
 	return func(opts *watchOptions) {
 		opts.createdNotify = true
 	}
 }
 
+// WithWatchProgressNotify 设置是否启用进度通知，启用后会定期收到当前修订版本号的通知。
 func WithWatchProgressNotify(enabled bool) WatchOption {
 	return func(opts *watchOptions) {
 		opts.progressNotify = enabled
@@ -91,36 +111,51 @@ func WithWatchProgressNotify(enabled bool) WatchOption {
 	}
 }
 
+// WithWatchFilterPut 过滤掉 Put 类型的事件，仅接收 Delete 事件。
 func WithWatchFilterPut() WatchOption {
 	return func(opts *watchOptions) {
 		opts.filterPut = true
 	}
 }
 
+// WithWatchFilterDelete 过滤掉 Delete 类型的事件，仅接收 Put 事件。
 func WithWatchFilterDelete() WatchOption {
 	return func(opts *watchOptions) {
 		opts.filterDelete = true
 	}
 }
 
+// WithWatchFragment 启用事件分片，允许将大型事件拆分为多个较小的片段传输。
 func WithWatchFragment() WatchOption {
 	return func(opts *watchOptions) {
 		opts.fragment = true
 	}
 }
 
+// WithWatchRangeEnd 设置监听的范围结束键，与起始键一起定义监听范围。
 func WithWatchRangeEnd(end string) WatchOption {
 	return func(opts *watchOptions) {
 		opts.rangeEnd = end
 	}
 }
 
+// WithWatchBuffer 设置监听事件通道的缓冲区大小。
 func WithWatchBuffer(size int) WatchOption {
 	return func(opts *watchOptions) {
 		opts.bufferSize = size
 	}
 }
 
+// WithWatchAutoReconnect 启用自动重连功能，当监听流因压缩错误而中断时自动恢复。
+// maxReconnects 控制最大连续重连次数，0 表示无限制。
+func WithWatchAutoReconnect(maxReconnects int) WatchOption {
+	return func(opts *watchOptions) {
+		opts.autoReconnect = true
+		opts.maxReconnects = maxReconnects
+	}
+}
+
+// Watch 监听指定键的变更事件，返回一个 WatchStream 用于接收事件通知。
 func (c *Client) Watch(ctx context.Context, key string, opts ...WatchOption) (WatchStream, error) {
 	if err := c.ensureOpen(); err != nil {
 		return nil, err
@@ -139,7 +174,7 @@ func (c *Client) Watch(ctx context.Context, key string, opts ...WatchOption) (Wa
 	}
 
 	streamCtx, cancel := context.WithCancel(context.Background())
-	userDone := doneChan(ctx)
+	userDone := DoneChan(ctx)
 	upstream := c.raw.Watch(streamCtx, appliedKey, clientOpts...)
 
 	stream := &watchStream{
@@ -154,6 +189,9 @@ func (c *Client) Watch(ctx context.Context, key string, opts ...WatchOption) (Wa
 		defer close(stream.done)
 		defer cancel()
 
+		reconnects := 0
+		currentUpstream := upstream
+
 		for {
 			select {
 			case <-c.ctx.Done():
@@ -161,7 +199,7 @@ func (c *Client) Watch(ctx context.Context, key string, opts ...WatchOption) (Wa
 				return
 			case <-userDone:
 				return
-			case resp, ok := <-upstream:
+			case resp, ok := <-currentUpstream:
 				if !ok {
 					return
 				}
@@ -169,12 +207,32 @@ func (c *Client) Watch(ctx context.Context, key string, opts ...WatchOption) (Wa
 					if !stream.isStopRequested() {
 						if c.ctx.Err() != nil {
 							stream.setErr(ErrClosed)
-						} else {
-							stream.setErr(err)
-							c.logWarn("etcdx watch terminated", zap.String("key", key), zap.Error(err))
+							return
 						}
+						if parsed.autoReconnect && isCompactedError(err) {
+							if parsed.maxReconnects > 0 && reconnects >= parsed.maxReconnects {
+								stream.setErr(fmt.Errorf("etcdx: watch reconnect limit reached (%d): %w", parsed.maxReconnects, err))
+								c.logWarn("etcdx watch reconnect limit reached", zap.String("key", key), zap.Int("reconnects", reconnects))
+								return
+							}
+							reconnects++
+							lastRev := stream.getLastRevision()
+							reconnOpts := rebuildWatchOptsFromRevision(clientOpts, lastRev+1)
+							currentUpstream = c.raw.Watch(streamCtx, appliedKey, reconnOpts...)
+							c.logWarn("etcdx watch auto-reconnecting after compaction",
+								zap.String("key", key),
+								zap.Int64("from_revision", lastRev+1),
+								zap.Int("reconnect_count", reconnects))
+							continue
+						}
+						stream.setErr(err)
+						c.logWarn("etcdx watch terminated", zap.String("key", key), zap.Error(err))
 					}
 					return
+				}
+				reconnects = 0
+				if resp.Header.Revision > 0 {
+					stream.setLastRevision(resp.Header.Revision)
 				}
 				if resp.Created {
 					if !stream.send(c, userDone, streamCtx.Done(), WatchEvent{
@@ -209,6 +267,18 @@ func (c *Client) Watch(ctx context.Context, key string, opts ...WatchOption) (Wa
 	return stream, nil
 }
 
+func isCompactedError(err error) bool {
+	return errors.Is(err, rpctypes.ErrCompacted)
+}
+
+func rebuildWatchOptsFromRevision(original []clientv3.OpOption, rev int64) []clientv3.OpOption {
+	out := make([]clientv3.OpOption, 0, len(original)+1)
+	out = append(out, original...)
+	out = append(out, clientv3.WithRev(rev))
+	return out
+}
+
+// WatchPrefix 监听指定前缀下所有键的变更事件，是 Watch 配合 WithWatchPrefix 选项的便捷方法。
 func (c *Client) WatchPrefix(ctx context.Context, prefix string, opts ...WatchOption) (WatchStream, error) {
 	opts = append(opts, WithWatchPrefix())
 	return c.Watch(ctx, prefix, opts...)
@@ -218,7 +288,7 @@ func (c *Client) buildWatchOptions(key, appliedKey string, opts ...WatchOption) 
 	out := watchOptions{
 		bufferSize: c.cfg.Watch.BufferSize,
 	}
-	if c.cfg.Watch.ProgressNotify {
+	if progressNotifyEnabled(c.cfg.Watch) {
 		out.progressNotify = true
 		out.progressNotifySet = true
 	}
@@ -297,13 +367,6 @@ func (c *Client) watchEventFromResponse(resp clientv3.WatchResponse, event *clie
 	return out
 }
 
-func doneChan(ctx context.Context) <-chan struct{} {
-	if ctx == nil {
-		return nil
-	}
-	return ctx.Done()
-}
-
 func (s *watchStream) C() <-chan WatchEvent {
 	return s.out
 }
@@ -366,4 +429,18 @@ func (s *watchStream) isStopRequested() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.stopRequested
+}
+
+func (s *watchStream) setLastRevision(rev int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rev > s.lastRevision {
+		s.lastRevision = rev
+	}
+}
+
+func (s *watchStream) getLastRevision() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastRevision
 }

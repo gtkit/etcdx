@@ -1,6 +1,7 @@
 package etcdx
 
 import (
+	"context"
 	"fmt"
 	"strings"
 )
@@ -100,4 +101,38 @@ func (c *Client) validateKey(key string) error {
 		return fmt.Errorf("%w: key must not be empty", ErrEmptyKey)
 	}
 	return nil
+}
+
+// NamespacedKey 将命名空间前缀拼接到键上，并正确处理分隔符。
+// 此函数导出供子包（lock、election、registry）使用。
+func NamespacedKey(namespace, key string) string {
+	if namespace == "" {
+		return key
+	}
+	if strings.HasPrefix(key, "/") {
+		return namespace + key
+	}
+	return namespace + "/" + key
+}
+
+// StripNamespace 从键中移除命名空间前缀。
+// 此函数导出供子包（lock、election、registry）使用。
+func StripNamespace(namespace, key string) string {
+	if namespace == "" {
+		return key
+	}
+	prefix := namespace + "/"
+	if strings.HasPrefix(key, prefix) {
+		return strings.TrimPrefix(key, prefix)
+	}
+	return key
+}
+
+// DoneChan 返回上下文的 Done 通道，如果 ctx 为 nil 则返回 nil。
+// 此函数导出供子包（lock、election、registry）使用。
+func DoneChan(ctx context.Context) <-chan struct{} {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Done()
 }
